@@ -1,7 +1,9 @@
 # -*- coding: utf-8 -*-
+import signal
 import sys
 import os
 import threading
+import socket
 from logging import Logger
 from concurrent import futures
 import grpc
@@ -57,6 +59,23 @@ def run_grpc_server(conf: dict, logger: Logger, exit_event: threading.Event):
     for add_func, servicer in servicer_mappings.items():
         add_func(servicer, server)
 
+    # 端口复用
+    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEPORT, 1)
+    ov = sock.getsockopt(socket.SOL_SOCKET, socket.SO_REUSEPORT)
+    if ov != 1:
+        logger.critical('[ABORT]Failed to set SO_REUSEPORT')
+        sys.exit(-1)
+
+    port = int(conf["port"])
+    sock.bind(("", port))
+    try:
+        sock.getsockname()
+    except Exception as e:
+        logger.critical(f'[ABORT]端口绑定失败: {conf["port"]}, {e}')
+        sock.close()
+        sys.exit(-1)
+
     # 准备监听
     host_port = f"{conf['host']}:{conf['port']}"
     server_key = conf.get('server_key')
@@ -83,16 +102,26 @@ def run_grpc_server(conf: dict, logger: Logger, exit_event: threading.Event):
             host_port
         )
 
-    # 老版本需要手动检测，新版本会自动检测
-    if listen_result != int(conf['port']):
-        logger.critical(f'[ABORT]端口监听失败: {host_port}')
-        server.stop(0)
-        sys.exit(-1)
+    # # 老版本需要手动检测，新版本会自动检测
+    # if listen_result != port:
+    #     logger.critical(f'[ABORT]端口监听失败: {host_port}')
+    #     server.stop(0)
+    #     sys.exit(-1)
+    logger.info(f"{listen_result}")
 
     server.start()
     logger.info(f'[SUCCESS]服务已开启: {host_port}，主进程: {os.getpid()}')
 
-    exit_event.wait()
+    # graceful shutdown
     grace_stop_seconds = conf.get('grace_stop_seconds')
-    server.stop(grace=grace_stop_seconds).wait()
-    logger.info(f'GRPC-Server 已停止')
+    def graceful_shutdown_handler(signum, frame):
+        logger.info(f"接收到信号: {signum}，准备关闭服务...")
+        server.stop(grace=grace_stop_seconds).wait()
+        sock.close()
+        logger.info(f'GRPC-Server 已停止')
+
+    for sig in [signal.SIGINT, signal.SIGTERM]:
+        signal.signal(sig, graceful_shutdown_handler)
+
+    exit_event.wait()
+    graceful_shutdown_handler(signal.SIGABRT, None)
